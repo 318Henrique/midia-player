@@ -11,7 +11,7 @@
   #palco.r180 { transform: rotate(180deg); transform-origin: center; }
   #palco.r270 { width: 100vh; height: 100vw; transform: rotate(-90deg) translateX(-100%); }
   .camada { position: absolute; left: 0; top: 0; width: 100%; height: 100%; opacity: 0; transition: opacity .6s ease; }
-  #palco.corte .camada { transition: none; }
+  #palco.corte .camada, #palco.corte-agora .camada { transition: none; }
   .camada.on { opacity: 1; }
   .camada img, .camada video { width: 100%; height: 100%; display: block; background: #000; object-fit: contain; }
   #palco.cover .camada img, #palco.cover .camada video { object-fit: cover; }
@@ -295,11 +295,17 @@ function exibir(it, g) {
     if (trocou || g !== geracao) return;
     trocou = true;
     esconderEspera();
+    var palco = document.getElementById('palco');
+    var semFade = it.tipo === 'video' || camadas[atual].querySelector('video');
+    if (semFade) palco.classList.add('corte-agora');   // vídeo entra/sai em corte seco: menos peso no TV Box
     proxCamada.classList.add('on');
     var antiga = camadas[atual];
     antiga.classList.remove('on');
+    var vAntigo = antiga.querySelector('video');
+    if (vAntigo) { try { vAntigo.pause(); } catch (e) {} }
+    if (semFade) setTimeout(function () { palco.classList.remove('corte-agora'); }, 50);
     atual = 1 - atual;
-    setTimeout(function () { if (!antiga.classList.contains('on')) limparCamada(antiga); }, 800);
+    setTimeout(function () { if (!antiga.classList.contains('on')) limparCamada(antiga); }, semFade ? 100 : 800);
     contarExibicao(it);
     atualizarInfo(it);
   }
