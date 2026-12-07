@@ -66,13 +66,38 @@ function hoje(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + 
 function hm(d) { return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
 function log(m) { try { console.log('[midia] ' + m); } catch (e) {} }
 
+var TIMEOUT_MS = 60000;   // uma chamada ao servidor não pode travar o player
+
 function gs(fn) {
   var args = Array.prototype.slice.call(arguments, 1);
+  return tentar(fn, args, 0);
+}
+
+function tentar(fn, args, n) {
+  return comTempo(chamar(fn, args), TIMEOUT_MS).catch(function (e) {
+    if (n >= 2) throw e;                       // até 3 tentativas
+    log(fn + ' falhou (' + (e && e.message || e) + '), tentando de novo');
+    return new Promise(function (r) { setTimeout(r, 2000 * (n + 1)); })
+      .then(function () { return tentar(fn, args, n + 1); });
+  });
+}
+
+function comTempo(promessa, ms) {
+  return new Promise(function (res, rej) {
+    var t = setTimeout(function () { rej(new Error('tempo esgotado')); }, ms);
+    promessa.then(function (v) { clearTimeout(t); res(v); }, function (e) { clearTimeout(t); rej(e); });
+  });
+}
+
+function chamar(fn, args) {
   if (API_URL) {
+    var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    if (ctrl) setTimeout(function () { ctrl.abort(); }, TIMEOUT_MS);
     return fetch(API_URL, {
       method: 'POST', redirect: 'follow',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ fn: fn, args: args })
+      body: JSON.stringify({ fn: fn, args: args }),
+      signal: ctrl ? ctrl.signal : undefined
     }).then(function (r) { return r.json(); })
       .then(function (j) { if (!j.ok) throw new Error(j.erro); return j.r; });
   }
