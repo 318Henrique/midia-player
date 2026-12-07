@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Mídia — Agência</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; cursor: none; }
+  #palco { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; background: #000; overflow: hidden; transform-origin: top left; }
+  #palco.r90  { width: 100vh; height: 100vw; transform: rotate(90deg) translateY(-100%); }
+  #palco.r180 { transform: rotate(180deg); transform-origin: center; }
+  #palco.r270 { width: 100vh; height: 100vw; transform: rotate(-90deg) translateX(-100%); }
+  .camada { position: absolute; left: 0; top: 0; width: 100%; height: 100%; opacity: 0; transition: opacity .6s ease; }
+  #palco.corte .camada { transition: none; }
+  .camada.on { opacity: 1; }
+  .camada img, .camada video { width: 100%; height: 100%; display: block; background: #000; object-fit: contain; }
+  #palco.cover .camada img, #palco.cover .camada video { object-fit: cover; }
+  #espera { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: none;
+            align-items: center; justify-content: center; flex-direction: column;
+            font: 600 3vmin/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: #888; text-align: center; }
+  #espera small { font-weight: 400; font-size: 2vmin; color: #555; }
+  #logo { position: absolute; z-index: 5; display: none; height: auto; pointer-events: none;
+          filter: drop-shadow(0 0 0.6vmin rgba(0,0,0,.55)); }
+  #logo.inferior-direito  { right: 2.5%; bottom: 3.5%; }
+  #logo.inferior-esquerdo { left: 2.5%;  bottom: 3.5%; }
+  #logo.superior-direito  { right: 2.5%; top: 3.5%; }
+  #logo.superior-esquerdo { left: 2.5%;  top: 3.5%; }
+  #palco.desligada #logo { display: none !important; }
+  #info { position: fixed; left: 16px; bottom: 16px; z-index: 9; display: none; white-space: pre;
+          font: 14px/1.45 ui-monospace, Menlo, Consolas, monospace; color: #fff;
+          background: rgba(0,0,0,.72); padding: 10px 14px; border-radius: 8px; }
+</style>
+</head>
+<body>
+<div id="palco">
+  <div class="camada" id="camadaA"></div>
+  <div class="camada" id="camadaB"></div>
+  <img id="logo" alt="">
+  <div id="espera"><div id="esperaTexto">Aguardando programação</div><small id="esperaSub"></small></div>
+</div>
+<div id="info"></div>
+
+<script>
+var PARAMS = new URLSearchParams(location.search);
+// URL do App da Web (Apps Script). Também aceita ?api= na URL.
+var API_PADRAO = 'https://script.google.com/macros/s/AKfycbyzoV48Rycm6gfYl4kF8E_jN8lDAVpEdaXIgken1EtsrfRWMawV2s_ZGO3re1a5xqJa/exec';
+var TELA = (PARAMS.get('tela') || '').trim();
+var DEBUG = PARAMS.get('debug') === '1';
+var API_URL = PARAMS.get('api') || API_PADRAO;
+
+var SYNC_MS = 5 * 60 * 1000;   // consulta a programação a cada 5 min
+var RETRY_MS = 60 * 1000;      // sem internet: tenta de novo em 1 min
+var PADRAO_S = 10;             // duração padrão de uma imagem
+var VIDEO_MAX_S = 300;         // trava de segurança para vídeo sem fim
+
+var estado = {
+  tela: null, versao: null, itens: [], idx: 0,
+  pendente: null, urls: {}, ultimoSync: null, erro: '', baixando: ''
+};
+var camadas = [document.getElementById('camadaA'), document.getElementById('camadaB')];
+var atual = 0, geracao = 0, timerExib = null, timerSync = null, db = null;
+
+// ---------- utilidades ----------
+function pad(n) { return ('0' + n).slice(-2); }
+function hoje(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
+function hm(d) { return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
+function log(m) { try { console.log('[midia] ' + m); } catch (e) {} }
+
+function gs(fn) {
+  var args = Array.prototype.slice.call(arguments, 1);
+  if (API_URL) {
+    return fetch(API_URL, {
+      method: 'POST', redirect: 'follow',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ fn: fn, args: args })
+    }).then(function (r) { return r.json(); })
+      .then(function (j) { if (!j.ok) throw new Error(j.erro); return j.r; });
+  }
+  return new Promise(function (res, rej) {
+    var r = google.script.run.withSuccessHandler(res).withFailureHandler(rej);
+    r[fn].apply(r, args);
+  });
+}
+
+function lsGet(k, padrao) {
+  try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : padrao; } catch (e) { return padrao; }
+}
+function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+
+// ---------- cache de mídias (IndexedDB) ----------
+function abrirDB() {
+  return new Promise(function (res) {
+    try {
+      var r = indexedDB.open('midia-agencia', 1);
+      r.onupgradeneeded = function () { r.result.createObjectStore('arquivos'); };
+      r.onsuccess = function () { db = r.result; res(db); };
+      r.onerror = function () { res(null); };
+    } catch (e) { res(null); }
+  });
+}
+function idb(modo, fn) {
+  return new Promise(function (res) {
+    if (!db) return res(null);
+    try {
+      var req = fn(db.transaction('arquivos', modo).objectStore('arquivos'));
+      req.onsuccess = function () { res(req.result === undefined ? null : req.result); };
+      req.onerror = function () { res(null); };
+    } catch (e) { res(null); }
+  });
+}
+function idbGet(k) { return idb('readonly', function (s) { return s.get(k); }); }
+function idbPut(k, v) { return idb('readwrite', function (s) { return s.put(v, k); }); }
+function idbDel(k) { return idb('readwrite', function (s) { return s.delete(k); }); }
+function idbChaves() { return idb('readonly', function (s) { return s.getAllKeys(); }); }
+
+function chave(f) {
+  if (!f) return '';
+  return f.tipo === 'drive' ? 'd:' + f.id + ':' + (f.alterado || '') : 'u:' + f.url;
+}
+
+function base64ParaBytes(s) {
+  var bin = atob(s), a = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i);
+  return a;
+}
+
+async function baixarDrive(f) {
+  var primeira = await gs('obterParteMidia', f.id, 0);
+  var partes = [base64ParaBytes(primeira.dados)];
+  for (var p = 1; p < primeira.total; p++) {
+    estado.baixando = f.id + ' (' + (p + 1) + '/' + primeira.total + ')';
+    atualizarInfo();
+    var r = await gs('obterParteMidia', f.id, p);
+    partes.push(base64ParaBytes(r.dados));
+  }
+  return new Blob(partes, { type: primeira.mime || f.mime || 'application/octet-stream' });
+}
+
+async function garantirMidia(item) {
+  var k = chave(item.fonte);
+  if (!k || estado.urls[k]) return;
+  var blob = await idbGet(k);
+  if (!blob) {
+    estado.baixando = item.titulo || item.id_midia;
+    atualizarInfo();
+    if (item.fonte.tipo === 'drive') {
+      blob = await baixarDrive(item.fonte);
+    } else {
+      try {
+        var resp = await fetch(item.fonte.url, { mode: 'cors' });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        blob = await resp.blob();
+      } catch (e) {
+        estado.urls[k] = item.fonte.url; // sem cache: toca direto do endereço
+        return;
+      }
+    }
+    await idbPut(k, blob);
+  }
+  estado.urls[k] = URL.createObjectURL(blob);
+}
+
+async function prepararItens(itens) {
+  for (var i = 0; i < itens.length; i++) {
+    try { await garantirMidia(itens[i]); }
+    catch (e) { log('falha ao baixar ' + itens[i].id_midia + ': ' + (e && e.message || e)); }
+  }
+  estado.baixando = '';
+  atualizarInfo();
+}
+
+async function limparCache() {
+  var usadas = {};
+  estado.itens.forEach(function (it) { usadas[chave(it.fonte)] = 1; });
+  if (estado.tela && estado.tela.logo) usadas[chave(estado.tela.logo.fonte)] = 1;
+  if (estado.pendente) estado.pendente.itens.forEach(function (it) { usadas[chave(it.fonte)] = 1; });
+  var ks = (await idbChaves()) || [];
+  for (var i = 0; i < ks.length; i++) {
+    if (!usadas[ks[i]]) {
+      await idbDel(ks[i]);
+      if (estado.urls[ks[i]]) { try { URL.revokeObjectURL(estado.urls[ks[i]]); } catch (e) {} delete estado.urls[ks[i]]; }
+    }
+  }
+}
+
+// ---------- regras de exibição ----------
+function dentroFaixa(agora, ini, fim) {
+  if (!ini && !fim) return true;
+  var t = hm(agora); ini = ini || '00:00'; fim = fim || '23:59';
+  return ini <= fim ? (t >= ini && t <= fim) : (t >= ini || t <= fim); // faixa que passa da meia-noite
+}
+function telaLigada(agora) {
+  var t = estado.tela;
+  if (!t) return true;
+  if (t.ativo === false) return false;
+  return dentroFaixa(agora, t.hora_liga, t.hora_desliga);
+}
+function elegivel(it, agora) {
+  var d = hoje(agora);
+  if (it.inicio && d < it.inicio) return false;
+  if (it.fim && d > it.fim) return false;
+  if (it.validade && d > it.validade) return false;
+  if (it.dias && it.dias.length && it.dias.indexOf(agora.getDay()) < 0) return false;
+  if (!dentroFaixa(agora, it.faixa_inicio, it.faixa_fim)) return false;
+  return !!estado.urls[chave(it.fonte)];
+}
+
+// ---------- reprodução ----------
+function aplicarPendente() {
+  var p = estado.pendente;
+  if (!p) return;
+  estado.pendente = null;
+  estado.versao = p.versao;
+  estado.itens = p.itens || [];
+  estado.idx = 0;
+  lsSet('mid_prog_' + TELA, { versao: estado.versao, tela: estado.tela, itens: estado.itens });
+  limparCache();
+  log('nova versão em uso: ' + estado.versao);
+  atualizarInfo();
+}
+
+function mostrarEspera(texto, sub) {
+  camadas.forEach(function (c) { c.classList.remove('on'); limparCamada(c); });
+  var e = document.getElementById('espera');
+  document.getElementById('esperaTexto').textContent = texto || '';
+  document.getElementById('esperaSub').textContent = sub || '';
+  e.style.display = texto ? 'flex' : 'none';
+}
+function esconderEspera() { document.getElementById('espera').style.display = 'none'; }
+
+function limparCamada(c) {
+  var v = c.querySelector('video');
+  if (v) { try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {} }
+  c.innerHTML = '';
+}
+
+function proximo() {
+  clearTimeout(timerExib);
+  var g = ++geracao;
+  if (estado.pendente && estado.idx === 0) aplicarPendente();
+
+  var agora = new Date();
+  var palco = document.getElementById('palco');
+  if (!telaLigada(agora)) { palco.classList.add('desligada'); mostrarEspera(''); timerExib = setTimeout(proximo, 30000); return; }
+  palco.classList.remove('desligada');
+
+  var lista = estado.itens;
+  for (var n = 0; n < lista.length; n++) {
+    var it = lista[estado.idx];
+    estado.idx = (estado.idx + 1) % lista.length;
+    if (elegivel(it, agora)) { exibir(it, g); return; }
+    if (estado.idx === 0 && estado.pendente) {   // fim do ciclo: entra a versão nova
+      aplicarPendente();
+      lista = estado.itens;
+      n = -1;
+    }
+  }
+  if (estado.pendente) { estado.idx = 0; timerExib = setTimeout(proximo, 200); return; }
+  mostrarEspera('Aguardando programação', 'Tela ' + (TELA || '?') + (estado.versao ? ' · versão ' + estado.versao : ''));
+  timerExib = setTimeout(proximo, 10000);
+}
+
+function exibir(it, g) {
+  var proxCamada = camadas[1 - atual];
+  limparCamada(proxCamada);
+  var src = estado.urls[chave(it.fonte)];
+  var trocou = false;
+
+  function trocar() {
+    if (trocou || g !== geracao) return;
+    trocou = true;
+    esconderEspera();
+    proxCamada.classList.add('on');
+    var antiga = camadas[atual];
+    antiga.classList.remove('on');
+    atual = 1 - atual;
+    setTimeout(function () { if (!antiga.classList.contains('on')) limparCamada(antiga); }, 800);
+    contarExibicao(it);
+    atualizarInfo(it);
+  }
+  function seguir() { if (g === geracao) proximo(); }
+
+  if (it.tipo === 'video') {
+    var v = document.createElement('video');
+    v.muted = true; v.playsInline = true; v.autoplay = true; v.preload = 'auto';
+    v.setAttribute('muted', ''); v.setAttribute('playsinline', '');
+    v.onplaying = trocar;
+    v.onended = seguir;
+    v.onerror = function () { log('erro no vídeo ' + it.id_midia); setTimeout(seguir, 500); };
+    v.src = src;
+    proxCamada.appendChild(v);
+    var p = v.play(); if (p && p.catch) p.catch(function () {});
+    var limite = it.duracao_s > 0 ? it.duracao_s : VIDEO_MAX_S;
+    timerExib = setTimeout(seguir, limite * 1000 + 1500);
+  } else {
+    var img = new Image();
+    img.onload = function () {
+      if (g !== geracao) return;
+      clearTimeout(timerExib);
+      trocar();
+      timerExib = setTimeout(seguir, (it.duracao_s > 0 ? it.duracao_s : padraoS()) * 1000);
+    };
+    img.onerror = function () { log('erro na imagem ' + it.id_midia); setTimeout(seguir, 500); };
+    img.src = src;
+    proxCamada.appendChild(img);
+    timerExib = setTimeout(seguir, 20000); // não travar se a imagem não carregar
+  }
+}
+function padraoS() { return (estado.tela && estado.tela.duracao_padrao) || PADRAO_S; }
+
+// ---------- contagem de exibições (proof of play) ----------
+function contarExibicao(it) {
+  var d = new Date();
+  var k = [hoje(d), pad(d.getHours()) + ':00', it.id_midia, it.id_contrato || ''].join('|');
+  var c = lsGet('mid_exib_' + TELA, {});
+  c[k] = (c[k] || 0) + 1;
+  lsSet('mid_exib_' + TELA, c);
+}
+function loteFechado() {
+  var d = new Date();
+  var agora = hoje(d) + '|' + pad(d.getHours()) + ':00';
+  var c = lsGet('mid_exib_' + TELA, {});
+  var itens = [], chaves = [];
+  Object.keys(c).forEach(function (k) {
+    var p = k.split('|');
+    if (p[0] + '|' + p[1] < agora) {           // só horas já encerradas
+      itens.push({ data: p[0], hora: p[1], id_midia: p[2], id_contrato: p[3], qtd: c[k] });
+      chaves.push(k);
+    }
+  });
+  return { itens: itens, chaves: chaves };
+}
+function removerLote(chaves) {
+  var c = lsGet('mid_exib_' + TELA, {});
+  chaves.forEach(function (k) { delete c[k]; });
+  lsSet('mid_exib_' + TELA, c);
+}
+
+// ---------- sincronização ----------
+function aplicarTela() {
+  var p = document.getElementById('palco');
+  var t = estado.tela || {};
+  var desligada = p.classList.contains('desligada');
+  p.className = desligada ? 'desligada' : '';
+  if (t.rotacao === 90) p.classList.add('r90');
+  if (t.rotacao === 180) p.classList.add('r180');
+  if (t.rotacao === 270) p.classList.add('r270');
+  if (t.ajuste === 'cover') p.classList.add('cover');
+  if (t.transicao === 'corte') p.classList.add('corte');
+  aplicarLogo(t.logo);
+}
+
+async function aplicarLogo(logo) {
+  var el = document.getElementById('logo');
+  if (!logo || !logo.fonte) { el.style.display = 'none'; el.removeAttribute('src'); return; }
+  try {
+    await garantirMidia({ fonte: logo.fonte, titulo: 'logo', id_midia: 'logo' });
+    estado.baixando = '';
+    var src = estado.urls[chave(logo.fonte)];
+    if (!src) { el.style.display = 'none'; return; }
+    el.className = logo.posicao || 'inferior-direito';
+    el.style.width = (logo.largura || 14) + '%';
+    el.style.opacity = logo.opacidade || 0.85;
+    if (el.getAttribute('src') !== src) el.src = src;
+    el.style.display = 'block';
+  } catch (e) { log('logo: ' + (e && e.message || e)); }
+}
+
+async function sincronizar() {
+  clearTimeout(timerSync);
+  var lote = loteFechado();
+  var versaoBase = estado.pendente ? estado.pendente.versao : estado.versao;
+  try {
+    var r = await gs('sincronizar', TELA, versaoBase, lote.itens);
+    removerLote(lote.chaves);
+    estado.ultimoSync = new Date();
+    estado.erro = '';
+    estado.tela = r.tela;
+    aplicarTela();
+    if (r.mudou) {
+      var novos = r.itens || [];
+      await prepararItens(novos);
+      estado.pendente = { versao: r.versao, itens: novos };
+      if (!estado.itens.length) { estado.idx = 0; proximo(); }
+    } else {
+      lsSet('mid_prog_' + TELA, { versao: estado.versao, tela: estado.tela, itens: estado.itens });
+    }
+    timerSync = setTimeout(sincronizar, SYNC_MS);
+  } catch (e) {
+    estado.erro = String((e && e.message) || e);
+    log('sincronização falhou: ' + estado.erro);
+    timerSync = setTimeout(sincronizar, RETRY_MS);
+    if (!estado.itens.length && !estado.pendente) {
+      mostrarEspera('Sem conexão com o sistema', estado.erro);
+    }
+  }
+  atualizarInfo();
+}
+
+// ---------- painel de status ----------
+var infoAte = 0;
+function atualizarInfo(it) {
+  var el = document.getElementById('info');
+  var mostrar = DEBUG || Date.now() < infoAte;
+  el.style.display = mostrar ? 'block' : 'none';
+  if (!mostrar) return;
+  var linhas = [
+    'Tela: ' + (TELA || '(falta ?tela=)') + (estado.tela && estado.tela.nome ? ' — ' + estado.tela.nome : ''),
+    'Versão: ' + (estado.versao || '—') + (estado.pendente ? '  (nova versão ' + estado.pendente.versao + ' na fila)' : ''),
+    'Peças: ' + estado.itens.length + '  ·  em cache: ' + Object.keys(estado.urls).length,
+    'Última sincronização: ' + (estado.ultimoSync ? hm(estado.ultimoSync) : '—')
+  ];
+  if (it) linhas.push('No ar: ' + (it.titulo || it.id_midia));
+  if (estado.baixando) linhas.push('Baixando: ' + estado.baixando);
+  if (estado.erro) linhas.push('Erro: ' + estado.erro);
+  el.textContent = linhas.join('\n');
+}
+function mostrarInfo(segundos) {
+  infoAte = Date.now() + segundos * 1000;
+  atualizarInfo();
+  setTimeout(atualizarInfo, segundos * 1000 + 50);
+}
+document.addEventListener('keydown', function () { mostrarInfo(15); });
+document.addEventListener('click', function () { mostrarInfo(15); });
+
+// ---------- início ----------
+(async function iniciar() {
+  if (!TELA) { mostrarEspera('Falta o código da tela', 'Abra o endereço com ?tela=ID-DA-TELA no final'); return; }
+  mostrarInfo(20);
+  await abrirDB();
+  var salvo = lsGet('mid_prog_' + TELA, null);
+  if (salvo) {                          // liga tocando o que já tinha, mesmo sem internet
+    estado.tela = salvo.tela;
+    estado.versao = salvo.versao;
+    aplicarTela();
+    await prepararItens(salvo.itens || []);
+    estado.itens = salvo.itens || [];
+  }
+  proximo();
+  sincronizar();
+})();
+</script>
+</body>
+</html>
